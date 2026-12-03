@@ -389,18 +389,30 @@ class _ElectionState extends State<Election> {
             for (final value in [true, false])
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
-                child: OutlinedButton(
-                  onPressed: busy ? null : () => setState(() => choice = value),
-                  child: Row(
-                    children: [
-                      Icon(
-                        choice == value
-                            ? Icons.radio_button_checked
-                            : Icons.radio_button_unchecked,
-                      ),
-                      const SizedBox(width: 12),
-                      Text(value ? 'Aprovado' : 'Reprovado'),
-                    ],
+                child: Semantics(
+                  selected: choice == value,
+                  child: FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: value
+                          ? const Color(0xff166534)
+                          : const Color(0xff991b1b),
+                      foregroundColor: Colors.white,
+                      iconColor: Colors.white,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => setState(() => choice = value),
+                    child: Row(
+                      children: [
+                        Icon(
+                          choice == value
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_unchecked,
+                        ),
+                        const SizedBox(width: 12),
+                        Text(value ? 'Aprovado' : 'Reprovado'),
+                      ],
+                    ),
                   ),
                 ),
               ),
