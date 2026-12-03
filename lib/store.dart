@@ -19,7 +19,8 @@ class Store {
     await factory.openDatabase(
       databasePath ?? join(await factory.getDatabasesPath(), 'pleitos.sqlite'),
       options: OpenDatabaseOptions(
-        version: 1,
+        version: 2,
+        onUpgrade: (db, old, next) => createReceipts(db),
         onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
         onCreate: (db, _) async {
           for (final sql in [
@@ -34,10 +35,29 @@ class Store {
           ]) {
             await db.execute(sql);
           }
+          await createReceipts(db);
         },
       ),
     ),
   );
+
+  static Future<void> createReceipts(Database db) async {
+    await db.execute(
+      'CREATE TABLE receipts(release INTEGER PRIMARY KEY, command TEXT UNIQUE, segment INTEGER NOT NULL, poll INTEGER NOT NULL, status TEXT NOT NULL)',
+    );
+    await db.execute(
+      "INSERT INTO receipts(release,segment,poll,status) SELECT r.id,r.segment,s.poll,'pending' FROM releases r JOIN segments s ON s.id=r.segment",
+    );
+  }
+
+  Future<RowData?> lastReceipt(int poll) async => (await db.query(
+    'receipts',
+    columns: ['release', 'status'],
+    where: 'poll=?',
+    whereArgs: [poll],
+    orderBy: 'release DESC',
+    limit: 1,
+  )).firstOrNull;
 
   Future<bool> needsAdmin() async =>
       (await db.query('users', limit: 1)).isEmpty;
@@ -304,22 +324,50 @@ class Store {
     return (await db.query('releases')).firstOrNull?['id'] as int?;
   }
 
-  Future<int> release(int actor, int segment) => db.transaction((tx) async {
-    await requireUser(tx, actor);
-    if ((await tx.rawQuery(
-      'SELECT s.id FROM segments s JOIN polls p ON p.id=s.poll WHERE s.id=? AND p.state=1',
-      [segment],
-    )).isEmpty) {
-      throw StateError('Selecione um segmento do pleito aberto.');
-    }
-    if ((await tx.query('releases')).isNotEmpty) {
-      throw StateError('Já existe uma liberação pendente.');
-    }
-    return tx.insert('releases', {'segment': segment});
-  });
+  Future<int> release(int actor, int segment, {String? command}) =>
+      db.transaction((tx) async {
+        await requireUser(tx, actor);
+        if (command != null) {
+          final old = (await tx.query(
+            'receipts',
+            where: 'command=?',
+            whereArgs: [command],
+          )).firstOrNull;
+          if (old != null) {
+            if (old['segment'] != segment) {
+              throw StateError('Comando de liberação divergente.');
+            }
+            return old['release'] as int;
+          }
+        }
+        if ((await tx.rawQuery(
+          'SELECT s.id FROM segments s JOIN polls p ON p.id=s.poll WHERE s.id=? AND p.state=1',
+          [segment],
+        )).isEmpty) {
+          throw StateError('Selecione um segmento do pleito aberto.');
+        }
+        if ((await tx.query('releases')).isNotEmpty) {
+          throw StateError('Já existe uma liberação pendente.');
+        }
+        final id = await tx.insert('releases', {'segment': segment});
+        await tx.rawInsert(
+          "INSERT INTO receipts(release,command,segment,poll,status) SELECT ?,?,id,poll,'pending' FROM segments WHERE id=?",
+          [id, command, segment],
+        );
+        return id;
+      });
 
   Future<void> cancel(int actor, int release) => db.transaction((tx) async {
     await requireUser(tx, actor);
+    if ((await tx.update(
+          'receipts',
+          {'status': 'cancelled'},
+          where: "release=? AND status='pending'",
+          whereArgs: [release],
+        )) !=
+        1) {
+      throw StateError('Liberação encerrada.');
+    }
     await tx.delete('releases', where: 'id=?', whereArgs: [release]);
   });
 
@@ -333,6 +381,12 @@ class Store {
     await tx.rawUpdate('UPDATE segments SET $column=$column+1 WHERE id=?', [
       rows.single['segment'],
     ]);
+    await tx.update(
+      'receipts',
+      {'status': 'recorded'},
+      where: 'release=?',
+      whereArgs: [release],
+    );
     await tx.delete('releases', where: 'id=?', whereArgs: [release]);
   });
 

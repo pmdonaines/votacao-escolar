@@ -1,4 +1,12 @@
+import 'dart:io' show WebSocket;
 import 'dart:typed_data';
+import 'dart:async';
+import 'dart:convert';
+
+import 'lan.dart';
+
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
@@ -41,72 +49,226 @@ class Election extends StatefulWidget {
   State<Election> createState() => _ElectionState();
 }
 
+enum AccessMode { urn, control }
+
 class _ElectionState extends State<Election> {
+  AccessMode? mode;
   Store? store;
-  RowData? user;
-  RowData? poll;
-  List<RowData> segments = [];
-  List<RowData> polls = [];
-  List<RowData> operators = [];
+  UrnHost? host;
+  ControlLink? link;
+  WebSocket? events;
+  StreamSubscription<void>? hostSub;
+  Timer? timer;
+  bool busy = false,
+      setup = false,
+      connected = false,
+      connecting = false,
+      live = false;
+  int page = 0, scanKey = 0, revision = 0;
+  int? segment;
+  String? error, outstanding;
+  RowData? poll, receipt;
+  List<RowData> segments = [], polls = [], operators = [];
   List<PollResult> results = [];
   final selected = <int>{};
-  int? segment, pending, ballot;
-  bool? choice;
-  bool setup = false, busy = false, ready = false, recorded = false;
-  int page = 0;
-  int get actor => user!['id'] as int;
-  bool get admin => user?['admin'] == 1;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => run(() async {
-        store = await (widget.openStore?.call() ?? Store.open(databaseFactory));
-        setup = await store!.needsAdmin();
-        ready = true;
-      }),
-    );
+  bool get admin => link?.user?['admin'] == 1;
+  int? get pending =>
+      receipt?['status'] == 'pending' ? receipt!['release'] as int : null;
+  void redraw() {
+    if (mounted) setState(() {});
   }
 
-  Future<void> run(Future<void> Function() job) async {
-    if (busy || !mounted) return;
-    setState(() => busy = true);
+  Future<void> run(Future<void> Function() action) async {
+    if (busy) return;
+    setState(() {
+      busy = true;
+      error = null;
+    });
     try {
-      await job();
+      await action();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              e is StateError
-                  ? e.message
-                  : 'Falha na operação. Confira os dados e tente novamente.',
-            ),
-          ),
-        );
-      }
+      error = e is StateError
+          ? e.message
+          : 'Não foi possível concluir. Confira a rede e tente novamente.';
     } finally {
-      if (mounted) setState(() => busy = false);
+      busy = false;
+      redraw();
     }
   }
 
+  Future<void> startUrn() async {
+    store ??= await (widget.openStore?.call() ?? Store.open(databaseFactory));
+    setup = await store!.needsAdmin();
+    if (setup) return;
+    host = await UrnHost.start(store!);
+    hostSub = host!.changes.stream.listen((_) {
+      redraw();
+    });
+    timer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (host!.account == null && DateTime.now().isAfter(host!.expiry)) {
+        host!.renew();
+      }
+    });
+  }
+
   Future<void> refresh() async {
-    poll = await store!.openPoll(actor);
-    pending = await store!.pending(actor);
-    segments = poll == null
-        ? []
-        : await store!.segments(actor, poll!['id'] as int);
-    if (!segments.any((s) => s['id'] == segment)) {
+    final client = link!;
+    final ticket = ++revision;
+    final state = await client.call('/state');
+    final management = page == 2 && admin ? await client.call('/admin') : null;
+    final reports = page == 1 ? await client.call('/reports') : null;
+    if (!mounted || ticket != revision || link != client) return;
+    final next = state['receipt'];
+    if (receipt?['release'] != next?['release'] ||
+        poll?['id'] != state['poll']?['id']) {
+      outstanding = null;
+      segment = null;
+    }
+    receipt = next;
+    live = state['live'] != null;
+    poll = state['poll'];
+    segments = rows(state['segments']);
+    if (!segments.any((r) => r['id'] == segment)) {
       segment = poll?['weighted'] == 1
           ? null
           : segments.firstOrNull?['id'] as int?;
     }
-    if (admin) {
-      polls = await store!.polls(actor);
-      operators = await store!.operators(actor);
+    if (management != null) {
+      polls = rows(management['polls']);
+      operators = rows(management['operators']);
     }
-    results = await store!.results(actor);
+    if (reports != null) {
+      results = [
+        for (final r in reports) PollResult(r['poll'], rows(r['segments'])),
+      ];
+    }
+    redraw();
+  }
+
+  Future<void> connectEvents() async {
+    final client = link;
+    if (connecting || events != null || client?.token == null) return;
+    connecting = true;
+    try {
+      await refresh();
+      final ws = await client!.watch();
+      if (!mounted || link != client) {
+        await ws.close();
+        return;
+      }
+      events = ws;
+      ws.pingInterval = const Duration(seconds: 4);
+      void lost() {
+        if (events == ws) {
+          events = null;
+          connected = false;
+          redraw();
+        }
+      }
+
+      ws.listen(
+        (_) async {
+          try {
+            await refresh();
+            if (events == ws) {
+              connected = true;
+              redraw();
+            }
+          } catch (_) {
+            lost();
+            await ws.close();
+          }
+        },
+        onError: (Object _) => lost(),
+        onDone: lost,
+      );
+    } catch (_) {
+      connected = false;
+    } finally {
+      connecting = false;
+      redraw();
+    }
+  }
+
+  Future<void> login(String name, String password) async {
+    await link!.pair(name, password);
+    timer?.cancel();
+    events?.close();
+    events = null;
+    connected = false;
+    revision++;
+    page = 0;
+    poll = null;
+    receipt = null;
+    live = false;
+    segment = null;
+    outstanding = null;
+    selected.clear();
+    results = [];
+    polls = [];
+    operators = [];
+    timer = Timer.periodic(const Duration(seconds: 3), (_) => connectEvents());
+    await connectEvents();
+    redraw();
+  }
+
+  Future<void> command(String path, Json data) async {
+    if (!connected) throw StateError('Aguarde a reconexão com a urna.');
+    await link!.call(path, data);
+    await refresh();
+  }
+
+  Future<void> release() async {
+    if (segment == null) return;
+    outstanding ??= nonce();
+    try {
+      await command('/release', {'segment': segment, 'command': outstanding});
+    } catch (_) {
+      // Se a resposta se perdeu, o estado oficial pode já ter mudado. Sincronize
+      // para liberar a mesa, mas preserve o comando para uma repetição segura.
+      if (connected) {
+        try {
+          await refresh();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  void reset() {
+    timer?.cancel();
+    hostSub?.cancel();
+    host?.close();
+    host = null;
+    events?.close();
+    events = null;
+    link?.close();
+    link = null;
+    mode = null;
+    setup = false;
+    connected = false;
+    error = null;
+    poll = null;
+    receipt = null;
+    segment = null;
+    outstanding = null;
+    selected.clear();
+    results = [];
+    operators = [];
+    polls = [];
+    page = 0;
+    revision++;
+    redraw();
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    hostSub?.cancel();
+    host?.close();
+    events?.close();
+    link?.close();
+    super.dispose();
   }
 
   Widget button(String label, VoidCallback job, {bool primary = false}) =>
@@ -135,17 +297,29 @@ class _ElectionState extends State<Election> {
       false;
 
   Future<void> edit([int? id]) async {
-    final data = id == null ? null : await store!.draft(actor, id);
-    final oldSegments = id == null
-        ? <RowData>[]
-        : await store!.segments(actor, id);
+    final draft = id == null ? null : await link!.call('/draft', {'id': id});
+    final data = draft == null
+        ? null
+        : {
+            ...Map<String, Object?>.from(draft['row']),
+            'photo': base64Decode(draft['row']['photo']),
+          };
+    final oldSegments = draft == null ? <RowData>[] : rows(draft['segments']);
     if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => PollEditor(
           row: data,
           segments: oldSegments,
-          save: (p, c, s) => store!.save(actor, id, p, c, s),
+          save: (p, c, s) async {
+            await link!.call('/save', {
+              'id': id,
+              'poll': p,
+              'name': c['name'],
+              'photo': base64Encode(c['photo'] as Uint8List),
+              'segments': s,
+            });
+          },
         ),
       ),
     );
@@ -185,12 +359,11 @@ class _ElectionState extends State<Election> {
                     )) {
                       return;
                     }
-                    await store!.transition(
-                      actor,
-                      p['id'] as int,
-                      close: close,
-                    );
-                    recorded = false;
+                    await link!.call('/transition', {
+                      'id': p['id'],
+                      'close': close,
+                    });
+
                     await refresh();
                   }),
                 ),
@@ -224,12 +397,11 @@ class _ElectionState extends State<Election> {
                         Credentials(
                           create: true,
                           submit: (name, login, password) async {
-                            await store!.createUser(
-                              actor,
-                              name,
-                              login,
-                              password,
-                            );
+                            await link!.call('/operator', {
+                              'name': name,
+                              'login': login,
+                              'password': password,
+                            });
                             if (mounted) Navigator.of(context).pop();
                           },
                         ),
@@ -253,7 +425,7 @@ class _ElectionState extends State<Election> {
                   'Desativar',
                   () => run(() async {
                     if (await confirm('Desativar operador', '${op['name']}')) {
-                      await store!.deactivate(actor, op['id'] as int);
+                      await link!.call('/deactivate', {'id': op['id']});
                       await refresh();
                     }
                   }),
@@ -261,24 +433,6 @@ class _ElectionState extends State<Election> {
         ),
     ]),
   );
-
-  Future<void> authorize(String password) async {
-    final current = actor;
-    final verified = await store!.login(user!['login'] as String, password);
-    if (user?['id'] != current || verified['id'] != current) {
-      throw StateError('Credenciais inválidas.');
-    }
-  }
-
-  Future<void> deskAction(Future<void> Function() action) async {
-    if (busy) throw StateError('Aguarde a operação em andamento.');
-    setState(() => busy = true);
-    try {
-      await action();
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
-  }
 
   Widget desk() {
     final p = poll;
@@ -300,13 +454,13 @@ class _ElectionState extends State<Election> {
           ),
           panel([
             heading('Liberação da urna'),
-            if (recorded)
+            if (receipt?['status'] == 'recorded')
               const ListTile(
                 leading: Icon(Icons.check_circle_outline),
                 title: Text('Voto registrado'),
               ),
             const SizedBox(height: 16),
-            if (pending != null)
+            if (pending != null && !live)
               const Text(
                 'Há uma liberação pendente. Retome a votação ou cancele a liberação.',
               ),
@@ -325,41 +479,344 @@ class _ElectionState extends State<Election> {
                       child: Text('${s['name']}'),
                     ),
                 ],
-                onChanged: busy
+                onChanged: busy || outstanding != null
                     ? null
                     : (value) => setState(() => segment = value),
               ),
             const SizedBox(height: 16),
-            Credentials(
-              key: ValueKey((pending, recorded, ballot)),
-              passwordOnly: true,
-              label: pending == null ? 'Liberar urna' : 'Retomar votação',
-              cancel: pending == null
-                  ? null
-                  : (password) => deskAction(() async {
-                      await authorize(password);
-                      await store!.cancel(actor, pending!);
-                      await refresh();
-                    }),
-              submit: (_, _, password) => deskAction(() async {
-                await authorize(password);
-                if (pending == null && segment == null) {
-                  throw StateError('Selecione o segmento do eleitor.');
-                }
-                ballot = pending ?? await store!.release(actor, segment!);
-                pending = ballot;
-                recorded = false;
-                choice = null;
-              }),
-            ),
+            if (pending == null)
+              FilledButton(
+                onPressed: busy || segment == null ? null : () => run(release),
+                child: const Text('Liberar urna'),
+              ),
+            if (pending != null) ...[
+              if (live) const Text('Urna liberada para um eleitor.'),
+              if (!live)
+                button(
+                  'Retomar votação',
+                  () => run(() => command('/resume', {'id': pending})),
+                ),
+              button(
+                'Cancelar liberação',
+                () => run(() async {
+                  final id = pending;
+                  if (await confirm(
+                    'Cancelar liberação',
+                    'A cédula deste eleitor será encerrada.',
+                  )) {
+                    await command('/cancel', {'id': id});
+                  }
+                }),
+              ),
+            ],
           ]),
         ),
       ],
     );
   }
 
-  Widget ballotPage() {
-    final p = poll!;
+  void scan(BarcodeCapture capture) {
+    if (link != null || mode != AccessMode.control) return;
+    final raw = capture.barcodes.firstOrNull?.rawValue;
+    if (raw == null) return;
+    try {
+      link = ControlLink(Invite.parse(raw));
+      error = null;
+    } catch (_) {
+      error = 'Leia o QR exibido pela urna.';
+    }
+    redraw();
+  }
+
+  Future<void> recover() async {
+    final h = host!;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Substituir controle'),
+        content: SingleChildScrollView(
+          child: SizedBox(
+            width: 360,
+            child: Credentials(
+              label: 'Revogar vínculo',
+              submit: (_, name, password) async {
+                await h.revoke(name, password);
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Voltar'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget urnScreen() {
+    if (setup) {
+      return panel([
+        heading('Cadastrar administrador da urna'),
+        Credentials(
+          create: true,
+          submit: (name, login, password) async {
+            await run(() async {
+              await store!.createUser(null, name, login, password);
+              await startUrn();
+            });
+          },
+        ),
+      ]);
+    }
+    final h = host;
+    if (h == null) {
+      return panel([
+        heading('Preparando a urna'),
+        if (!busy) button('Tentar novamente', () => run(startUrn)),
+      ]);
+    }
+    final id = h.ballot;
+    if (id != null) {
+      return Ballot(
+        key: ValueKey(id),
+        poll: h.ballotPoll!,
+        busy: busy,
+        onConfirm: (value) => run(() => h.vote(id, value)),
+      );
+    }
+    if (h.account != null) {
+      return panel([
+        heading('Aguardando liberação'),
+        const Text('Aguarde o mesário liberar a urna para votar.'),
+      ]);
+    }
+    return columns(
+      identity(
+        'Urna/Mesa',
+        'No outro aparelho, escolha Mesário/Administrador e leia o QR.',
+        school: true,
+      ),
+      panel([
+        heading('Conectar controle'),
+        Center(
+          child: QrImageView(
+            data: h.invite.code,
+            size: 220,
+            backgroundColor: Colors.white,
+          ),
+        ),
+        Text('Rede local · ${h.address}', textAlign: TextAlign.center),
+      ]),
+    );
+  }
+
+  Widget controlScreen() {
+    final client = link;
+    if (client == null) {
+      return columns(
+        identity(
+          'Mesário/Administrador',
+          'Aponte a câmera para o QR da urna.',
+          emblem: bookMark(light: true),
+        ),
+        SizedBox(
+          height: 280,
+          child: MobileScanner(
+            key: ValueKey(scanKey),
+            onDetect: scan,
+            errorBuilder: (ctx, e) => panel([
+              const Text(
+                'Permita o acesso à câmera nas configurações do aplicativo e tente novamente.',
+              ),
+              button(
+                'Tentar leitura novamente',
+                () => setState(() => scanKey++),
+              ),
+            ]),
+          ),
+        ),
+      );
+    }
+    if (client.token == null) {
+      return panel([
+        heading('Entrar no controle'),
+        if (client.user == null)
+          Credentials(
+            submit: (_, name, password) => run(() => login(name, password)),
+          )
+        else
+          const Text('O vínculo foi encerrado. Leia o novo QR da urna.'),
+        button('Ler outro QR', () {
+          reset();
+          setState(() => mode = AccessMode.control);
+        }),
+      ]);
+    }
+    if (!connected) {
+      return panel([
+        heading('Reconectando à urna'),
+        const Text('Confira se os aparelhos continuam na mesma rede.'),
+        button(
+          'Ler novo QR',
+          () => run(() async {
+            if (await confirm(
+              'Trocar de vínculo',
+              'Use esta opção se a urna foi reiniciada ou o administrador revogou o vínculo anterior.',
+            )) {
+              reset();
+              setState(() => mode = AccessMode.control);
+            }
+          }),
+        ),
+      ]);
+    }
+    return switch (page) {
+      0 => desk(),
+      1 => Reports(results: results, selected: selected),
+      _ => admin ? adminPage() : desk(),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final control = mode == AccessMode.control && link?.token != null;
+    return PopScope(
+      canPop: mode == null,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Row(
+            children: [
+              bookMark(),
+              const SizedBox(width: 12),
+              const Flexible(child: Text('Dona Inês  |  Votação Escolar')),
+            ],
+          ),
+          actions: [
+            if (control)
+              Tooltip(
+                message: connected
+                    ? 'Conectado à urna'
+                    : 'Sem conexão com a urna',
+                child: Icon(
+                  connected ? Icons.wifi : Icons.wifi_off,
+                  semanticLabel: connected
+                      ? 'Conectado à urna'
+                      : 'Sem conexão com a urna',
+                ),
+              ),
+            if (mode == AccessMode.urn && host?.account != null)
+              IconButton(
+                tooltip: 'Substituir controle',
+                onPressed: busy ? null : recover,
+                icon: const Icon(Icons.lock_outline),
+              ),
+            if (mode != null && host?.account == null)
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => run(() async {
+                        if (control) await link!.call('/unlink');
+                        reset();
+                      }),
+                child: const Text('Sair'),
+              ),
+          ],
+        ),
+        bottomNavigationBar: control && connected
+            ? NavigationBar(
+                selectedIndex: page < (admin ? 3 : 2) ? page : 0,
+                onDestinationSelected: busy
+                    ? null
+                    : (index) => run(() async {
+                        page = index;
+                        await refresh();
+                      }),
+                destinations: [
+                  const NavigationDestination(
+                    icon: Icon(Icons.how_to_vote_outlined),
+                    label: 'Mesa',
+                  ),
+                  const NavigationDestination(
+                    icon: Icon(Icons.bar_chart),
+                    label: 'Relatórios',
+                  ),
+                  if (admin)
+                    const NavigationDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      label: 'Administração',
+                    ),
+                ],
+              )
+            : null,
+        body: Column(
+          children: [
+            if (busy) const LinearProgressIndicator(),
+            if (error != null)
+              Text(
+                error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            Expanded(
+              child: content(switch (mode) {
+                null => panel([
+                  heading('Como deseja iniciar?'),
+                  columns(
+                    panel([
+                      heading('Urna/Mesa'),
+                      const Text('Neste aparelho o eleitor registra o voto.'),
+                      button(
+                        'Iniciar urna',
+                        () => run(() async {
+                          mode = AccessMode.urn;
+                          await startUrn();
+                        }),
+                        primary: true,
+                      ),
+                    ]),
+                    panel([
+                      heading('Mesário/Administrador'),
+                      const Text('Controle uma urna pela rede local.'),
+                      button(
+                        'Conectar à urna',
+                        () => setState(() => mode = AccessMode.control),
+                      ),
+                    ]),
+                  ),
+                ]),
+                AccessMode.urn => urnScreen(),
+                AccessMode.control => controlScreen(),
+              }),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class Ballot extends StatefulWidget {
+  const Ballot({
+    super.key,
+    required this.poll,
+    required this.busy,
+    required this.onConfirm,
+  });
+  final RowData poll;
+  final bool busy;
+  final ValueChanged<bool> onConfirm;
+  @override
+  State<Ballot> createState() => _BallotState();
+}
+
+class _BallotState extends State<Ballot> {
+  bool? choice;
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.poll;
+    final busy = widget.busy;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -420,130 +877,12 @@ class _ElectionState extends State<Election> {
             FilledButton(
               onPressed: busy || choice == null
                   ? null
-                  : () => run(() async {
-                      await store!.vote(ballot!, choice!);
-                      ballot = null;
-                      pending = null;
-                      choice = null;
-                      recorded = true;
-                      if (poll?['weighted'] == 1) segment = null;
-                    }),
+                  : () => widget.onConfirm(choice!),
               child: const Text('Confirmar voto'),
             ),
           ]),
         ),
       ],
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final inBallot = ballot != null;
-    return PopScope(
-      canPop: !inBallot,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Row(
-            children: [
-              bookMark(),
-              const SizedBox(width: 12),
-              const Flexible(child: Text('Dona Inês  |  Votação Escolar')),
-            ],
-          ),
-          actions: [
-            if (user != null && !inBallot)
-              TextButton(
-                onPressed: busy
-                    ? null
-                    : () => setState(() {
-                        user = null;
-                        selected.clear();
-                        recorded = false;
-                        page = 0;
-                      }),
-                child: const Text('Sair'),
-              ),
-          ],
-        ),
-        bottomNavigationBar: user == null || inBallot
-            ? null
-            : NavigationBar(
-                selectedIndex: page,
-                onDestinationSelected: busy
-                    ? null
-                    : (index) => setState(() => page = index),
-                destinations: [
-                  const NavigationDestination(
-                    icon: Icon(Icons.how_to_vote_outlined),
-                    label: 'Mesa',
-                  ),
-                  const NavigationDestination(
-                    icon: Icon(Icons.bar_chart),
-                    label: 'Relatórios',
-                  ),
-                  if (admin)
-                    const NavigationDestination(
-                      icon: Icon(Icons.settings_outlined),
-                      label: 'Administração',
-                    ),
-                ],
-              ),
-        body: Column(
-          children: [
-            if (busy) const LinearProgressIndicator(),
-            Expanded(
-              child: content(
-                !ready
-                    ? const Center(child: Text('Abrindo banco de dados…'))
-                    : user == null
-                    ? columns(
-                        identity(
-                          'Votação Escolar',
-                          'Dona Inês · Paraíba',
-                          emblem: bookMark(light: true),
-                        ),
-                        panel([
-                          heading(setup ? 'Cadastrar administrador' : 'Entrar'),
-                          Credentials(
-                            create: setup,
-                            key: ValueKey(setup),
-                            submit: (name, login, password) async {
-                              if (setup) {
-                                await store!.createUser(
-                                  null,
-                                  name,
-                                  login,
-                                  password,
-                                );
-                              }
-                              final account = await store!.login(
-                                login,
-                                password,
-                              );
-                              user = account;
-                              try {
-                                await refresh();
-                              } catch (_) {
-                                user = null;
-                                rethrow;
-                              }
-                              if (mounted) setState(() => setup = false);
-                            },
-                          ),
-                        ]),
-                      )
-                    : inBallot
-                    ? ballotPage()
-                    : switch (page) {
-                        0 => desk(),
-                        1 => Reports(results: results, selected: selected),
-                        _ => adminPage(),
-                      },
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }
